@@ -1,0 +1,173 @@
+import requests
+import json
+import os
+import numpy as np
+import re
+import time
+from flask import Flask, request, jsonify, render_template
+
+try:
+    import pdfplumber
+except ImportError:
+    print('Installing pdfplumber...')
+    os.system('pip install pdfplumber')
+    import pdfplumber
+
+try:
+    from sentence_transformers import models, SentenceTransformer
+except ImportError:
+    print('Installing sentence-transformers and transformers...')
+    os.system('pip install sentence-transformers transformers torch')
+    from sentence_transformers import models, SentenceTransformer
+
+app = Flask(__name__,
+template_folder='.',
+static_folder='.',
+static_url_path='')
+
+# --- Configuration ---
+API_KEY = "OYIcYMnkX68MVeH8qNb16TJEILkmcTDS"
+MODEL_ID = "mistral-medium"
+MISTRAL_API_URL = "https://api.mistral.ai/v1/chat/completions"
+PDF_PATH = "/Users/gustavopadovezi/Desktop/ALL CONTENT/SOSORT_guideline.pdf"
+CHUNK_SIZE = 500
+MAX_CONTEXT_LENGTH = 4000  # Max chars in context
+
+headers = {
+    "Authorization": f"Bearer {API_KEY}",
+    "Content-Type": "application/json"
+}
+
+# --- PDF Text Extraction ---
+def extract_pdf_text(pdf_path):
+    try:
+        text = ""
+        with pdfplumber.open(pdf_path) as pdf:
+            for page in pdf.pages:
+                page_text = page.extract_text()
+                if page_text:
+                    text += page_text + "\n"
+        return text
+    except Exception as e:
+        print(f"❌ Failed to extract text from PDF: {e}")
+        return ""
+
+# --- Smart Sentence-Aware Chunking ---
+def smart_chunk_text(text, max_len=CHUNK_SIZE):
+    sentences = re.split(r'(?<=[.!?])\s+', text)
+    chunks, current_chunk = [], ""
+    for sentence in sentences:
+        if len(current_chunk) + len(sentence) < max_len:
+            current_chunk += sentence + " "
+        else:
+            chunks.append(current_chunk.strip())
+            current_chunk = sentence + " "
+    if current_chunk:
+        chunks.append(current_chunk.strip())
+    return chunks
+
+# --- Embedding ---
+def get_embedding(text, model):
+    return model.encode(text, normalize_embeddings=True)
+
+# --- Cosine Similarity ---
+def cosine_similarity(a, b):
+    a = np.array(a)
+    b = np.array(b)
+    return np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b))
+
+# --- Top-k Retrieval ---
+def retrieve_relevant_chunks(chunks, chunk_embeddings, query_embedding, top_k=3):
+    similarities = [cosine_similarity(chunk_emb, query_embedding) for chunk_emb in chunk_embeddings]
+    top_indices = np.argsort(similarities)[-top_k:][::-1]
+    return [chunks[i] for i in top_indices]
+
+# Setup Globals
+pdf_text = ""
+chunks = []
+embedder = None
+chunk_embeddings = []
+
+def init_app():
+    global pdf_text, chunks, embedder, chunk_embeddings
+    print("--- Initialization ---")
+    pdf_text = extract_pdf_text(PDF_PATH)
+    if not pdf_text:
+        print("⚠️ No text extracted. Exiting.")
+        return False
+    
+    chunks = smart_chunk_text(pdf_text)
+    
+    print("🔬 Loading PubMedBERT model...")
+    biomedical_model = models.Transformer("microsoft/BiomedNLP-PubMedBERT-base-uncased-abstract")
+    pooling = models.Pooling(
+        word_embedding_dimension=biomedical_model.get_word_embedding_dimension(),
+        pooling_mode_mean_tokens=True
+    )
+    embedder = SentenceTransformer(modules=[biomedical_model, pooling])
+    
+    print("⚙️ Embedding PDF chunks (this may take a while)...")
+    start_time = time.time()
+    chunk_embeddings = [get_embedding(chunk, embedder) for chunk in chunks]
+    print(f"✅ Embedding completed in {time.time() - start_time:.2f} seconds.")
+    return True
+
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+@app.route("/api/chat", methods=["POST"])
+def chat():
+    data = request.json
+    user_query = data.get("query", "")
+    if not user_query:
+        return jsonify({"error": "No query provided"}), 400
+
+    user_query_clean = user_query.strip().replace("\n", " ")
+    query_embedding = get_embedding(user_query_clean, embedder)
+    relevant_chunks = retrieve_relevant_chunks(chunks, chunk_embeddings, query_embedding, top_k=3)
+    context = "\n".join(relevant_chunks)
+
+    if len(context) > MAX_CONTEXT_LENGTH:
+        context = context[:MAX_CONTEXT_LENGTH]
+
+    messages = [
+        {"role": "system", "content": "You are a helpful AI assistant. Use the following context to answer the user's question. Focus on clarity and accuracy relevant to the medical/biological text given in context."},
+        {"role": "system", "content": f"Context from PDF:\n{context}"},
+        {"role": "user", "content": user_query}
+    ]
+
+    payload = {
+        "model": MODEL_ID,
+        "messages": messages,
+        "temperature": 0.7,
+        "max_tokens": 1024,
+        "stream": False,
+        "top_p": 0.95
+    }
+
+    try:
+        response = requests.post(MISTRAL_API_URL, headers=headers, data=json.dumps(payload))
+        response.raise_for_status()
+        mistral_data = response.json()
+        
+        answer = mistral_data["choices"][0]["message"]["content"]
+        
+        previews = []
+        for i, chunk in enumerate(relevant_chunks):
+            previews.append(chunk.strip())
+
+        return jsonify({
+            "answer": answer,
+            "chunks": previews
+        })
+
+    except Exception as e:
+        print(f"❌ Error during LLM request: {e}")
+        return jsonify({"error": str(e)}), 500
+
+if __name__ == "__main__":
+    if init_app():
+        app.run(debug=True, port=5000, use_reloader=False) # Important: disable reloader to avoid downloading models twice natively
+    else:
+        print("Initialization failed.")
